@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -267,6 +268,7 @@ def _worker_call(args):
 
 
 def configure_worker() -> None:
+    os.environ["TQDM_DISABLE"] = "1"
     torch.set_num_threads(1)
 
 

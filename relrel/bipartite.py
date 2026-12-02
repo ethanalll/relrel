@@ -44,6 +44,6 @@ def sample_bipartite_assignments(
         if not np.isfinite(total) or total <= 0:
             raise ValueError("HSBM affinities must have positive finite total mass")
         cdf = np.cumsum(weights / total)
-        cdf[-1] = 1.0
+        cdf /= cdf[-1]
         assignments[start:stop] = np.searchsorted(cdf, draws[start:stop], side="right")
     return assignments

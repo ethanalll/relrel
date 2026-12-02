@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import torch
 from torch_frame import stype
-from tqdm import tqdm
 
+from relrel.bipartite import sample_bipartite_assignments
 from relrel.config import DAGParams, SCMParams
 from relrel.dag import DAG_REGISTRY
 from relrel.generation import FixedMLP, calibrate_quantiles
@@ -21,7 +21,6 @@ from relrel.utils import (
     CategoricalDecoder,
     CategoricalEncoder,
     TableType,
-    get_bipartite_hsbm,
     set_random_seed,
 )
 
@@ -287,9 +286,7 @@ class SCM:
         for fkey_col, foreign_table_name in self.fkey_col_to_pkey_table.items():
             foreign_scm = self.foreign_scm_info[foreign_table_name]
             foreign_scms.append(foreign_scm)
-            bi_g = self.bi_fk_pk_graph_map[foreign_table_name]
-            parent_node_name = list(bi_g.in_edges(f"b{row_idx}"))[0][0]
-            foreign_row_idx = bi_g.nodes[parent_node_name]["node_idx"]
+            foreign_row_idx = int(self.bi_fk_pk_offsets[foreign_table_name][row_idx])
             foreign_row_idxs.append(foreign_row_idx)
             row[fkey_col] = foreign_row_idx
 
@@ -304,12 +301,8 @@ class SCM:
         return row
 
     def initialize_bi_fk_pk_graph_map(self):
-        self.bi_fk_pk_graph_map = {}
-        for foreign_table_name, foreign_scm in tqdm(
-            self.foreign_scm_info.items(),
-            desc="Generating bi_fk_pk_graphs",
-            leave=False,
-        ):
+        self.bi_fk_pk_offsets: dict[str, np.ndarray] = {}
+        for foreign_table_name, foreign_scm in self.foreign_scm_info.items():
             num_levels = self.scm_params.bi_hsbm_levels_choices.sample_uniform()
             hierarchy_a = [
                 self.scm_params.bi_hsbm_clusters_per_level_choices.sample_uniform()
@@ -319,13 +312,12 @@ class SCM:
                 self.scm_params.bi_hsbm_clusters_per_level_choices.sample_uniform()
                 for _ in range(num_levels)
             ]
-            bi_g = get_bipartite_hsbm(
+            self.bi_fk_pk_offsets[foreign_table_name] = sample_bipartite_assignments(
                 size_a=len(foreign_scm.df),
                 size_b=self.num_rows,
                 hierarchy_a=hierarchy_a,
                 hierarchy_b=hierarchy_b,
             )
-            self.bi_fk_pk_graph_map[foreign_table_name] = bi_g
 
     def _apply_projection(self, projection, tensor: torch.Tensor) -> torch.Tensor:
         if self.fixed_mlp:
@@ -347,14 +339,7 @@ class SCM:
         foreign_input = torch.zeros((num_rows, self.scm_params.mlp_emb_dim))
         for fkey_col, foreign_table_name in self.fkey_col_to_pkey_table.items():
             foreign_scm = self.foreign_scm_info[foreign_table_name]
-            bi_g = self.bi_fk_pk_graph_map[foreign_table_name]
-            offsets = np.array(
-                [
-                    bi_g.nodes[list(bi_g.in_edges(f"b{row_idx}"))[0][0]]["node_idx"]
-                    for row_idx in range(num_rows)
-                ],
-                dtype=np.int64,
-            )
+            offsets = self.bi_fk_pk_offsets[foreign_table_name]
             frame_data[fkey_col] = offsets
             parent_col_nodes = sorted(foreign_scm.col_nodes)
             if not parent_col_nodes:
@@ -439,6 +424,123 @@ class SCM:
             )
         return self.df
 
+    @torch.no_grad()
+    def _generate_df_original(
+        self,
+        num_rows: int,
+        min_timestamp: pd.Timestamp | None = None,
+        max_timestamp: pd.Timestamp | None = None,
+    ):
+        """Evaluate PluRel's per-table SCM row-by-row with precomputed DAG/foreign plans.
+
+        Preserves exact RNG draw order and floating-point evaluation order of PluRel v1.0.0.
+        """
+        frame_data: dict[str, np.ndarray] = {}
+        if self.pkey_col is not None:
+            frame_data[self.pkey_col] = np.arange(num_rows, dtype=np.int64)
+
+        foreign_specs = []
+        for fkey_col, foreign_table_name in self.fkey_col_to_pkey_table.items():
+            foreign_scm = self.foreign_scm_info[foreign_table_name]
+            offsets = self.bi_fk_pk_offsets[foreign_table_name]
+            frame_data[fkey_col] = offsets
+
+            col_meta = {}
+            for p_node in sorted(foreign_scm.col_nodes):
+                p_attrs = foreign_scm.dag.graph.nodes[p_node]
+                col_name = p_attrs["col_name"]
+                col_meta[col_name] = (
+                    p_attrs["_stype"],
+                    p_attrs["collation_encoders"][(foreign_table_name, self.table_name)],
+                )
+            col_entries = []
+            for col_name in foreign_scm.df.columns:
+                if col_name not in col_meta:
+                    continue
+                col_stype, encoder = col_meta[col_name]
+                arr = foreign_scm.df[col_name].to_numpy(copy=True)
+                if col_stype == stype.numerical:
+                    col_tensor = torch.as_tensor(arr, dtype=torch.float32)
+                else:
+                    col_tensor = torch.as_tensor(arr, dtype=torch.long)
+                col_entries.append((col_tensor, encoder))
+            foreign_weight = 1.0 / len(col_entries) if col_entries else 0.0
+            foreign_specs.append((offsets, col_entries, foreign_weight))
+
+        source_node_set = set(self.source_nodes)
+        graph = self.dag.graph
+        node_to_idx: dict[int, int] = {}
+        node_plan = []
+        for gen in nx.topological_generations(graph):
+            for node in gen:
+                idx = len(node_to_idx)
+                node_to_idx[node] = idx
+                attrs = graph.nodes[node]
+                is_cat = attrs["_stype"] == stype.categorical
+                if node in source_node_set:
+                    node_plan.append(
+                        (idx, True, is_cat, self.source_node_to_ts_data_gen[node], None, None)
+                    )
+                else:
+                    parents = tuple(
+                        (
+                            node_to_idx[p],
+                            graph.edges[p, node]["encoder"],
+                            graph.get_edge_data(p, node)["weight"],
+                        )
+                        for p in graph.predecessors(node)
+                    )
+                    node_plan.append(
+                        (idx, False, is_cat, attrs["noise_dist"], parents, attrs["decoder"])
+                    )
+
+        sorted_col_nodes = sorted(self.col_nodes)
+        out_specs = []
+        for node in sorted_col_nodes:
+            attrs = graph.nodes[node]
+            col_name = attrs["col_name"]
+            arr_dtype = np.int64 if attrs["_stype"] == stype.categorical else np.float64
+            out_arr = np.empty(num_rows, dtype=arr_dtype)
+            frame_data[col_name] = out_arr
+            out_specs.append((node_to_idx[node], out_arr))
+
+        emb_dim = self.scm_params.mlp_emb_dim
+        noise_shape = (emb_dim,)
+        node_values: list[torch.Tensor | None] = [None] * len(node_plan)
+
+        for row_idx in range(num_rows):
+            foreign_scms_row_embds = []
+            for offsets, col_entries, foreign_weight in foreign_specs:
+                f_row_idx = int(offsets[row_idx])
+                row_embds = [
+                    encoder(col_tensor[f_row_idx : f_row_idx + 1]).squeeze()
+                    for col_tensor, encoder in col_entries
+                ]
+                foreign_scms_row_embds.append((row_embds, foreign_weight))
+
+            for idx, is_source, is_cat, gen_or_noise, parents, decoder in node_plan:
+                if is_source:
+                    val = gen_or_noise.get_value(row_idx=row_idx)
+                    node_values[idx] = torch.LongTensor([val]) if is_cat else torch.Tensor([val])
+                else:
+                    node_emb = gen_or_noise.sample(sample_shape=noise_shape).squeeze() / emb_dim
+                    for p_idx, encoder, weight in parents:
+                        node_emb += weight * encoder(node_values[p_idx]).squeeze()
+                    for row_embds, foreign_weight in foreign_scms_row_embds:
+                        for foreign_row_embd in row_embds:
+                            node_emb += foreign_weight * foreign_row_embd
+                    node_values[idx] = decoder(node_emb)
+
+            for idx, out_arr in out_specs:
+                out_arr[row_idx] = node_values[idx].item()
+
+        self.df = pd.DataFrame(frame_data)
+        if min_timestamp and max_timestamp:
+            self.df["date"] = pd.date_range(
+                start=min_timestamp, end=max_timestamp, periods=num_rows
+            )
+        return self.df
+
     def generate_df(
         self,
         num_rows: int,
@@ -455,17 +557,11 @@ class SCM:
                 min_timestamp=min_timestamp,
                 max_timestamp=max_timestamp,
             )
-        self.df = pd.DataFrame(
-            [
-                self.generate_row(row_idx=row_idx)
-                for row_idx in tqdm(range(self.num_rows), desc="generating rows", leave=False)
-            ]
+        return self._generate_df_original(
+            num_rows=num_rows,
+            min_timestamp=min_timestamp,
+            max_timestamp=max_timestamp,
         )
-        if min_timestamp and max_timestamp:
-            self.df["date"] = pd.date_range(
-                start=min_timestamp, end=max_timestamp, periods=num_rows
-            )
-        return self.df
 
     def collate_feature_embeddings(self, row_idx: int, child_table_name: int):
         col_to_stype = {}

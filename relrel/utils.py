@@ -7,7 +7,6 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import torch
-from tqdm import tqdm
 
 from relrel.config import SCMParams
 
@@ -100,25 +99,25 @@ def get_bipartite_hsbm(size_a: int, size_b: int, hierarchy_a: list, hierarchy_b:
             hierarchy=list(cluster_at_levels_b[b_idx]),
         )
 
-    for b_idx, b_node in tqdm(enumerate(nodes_b), desc="adding edges in bi_hsbm", leave=False):
-        probs = np.array(
-            [
-                get_nodes_connect_prob(
-                    node_idx_a=a_idx,
-                    node_idx_b=b_idx,
-                    probs_at_levels=probs_at_levels,
-                    cluster_at_levels_a=cluster_at_levels_a,
-                    cluster_at_levels_b=cluster_at_levels_b,
-                )
-                for a_idx in range(size_a)
-            ]
-        )
-        try:
-            probs = probs / probs.sum()
-        except ValueError:
-            probs = None
-        a_idx = np.random.choice(range(size_a), p=probs)
-        bi_hsbm.add_edge(nodes_a[a_idx], b_node)
+    draws = np.random.random_sample(size_b)
+    starts = np.r_[
+        0,
+        np.flatnonzero(np.any(cluster_at_levels_b[1:] != cluster_at_levels_b[:-1], axis=1)) + 1,
+        size_b,
+    ]
+    a_indices = np.empty(size_b, dtype=np.int64)
+    for start, stop in zip(starts[:-1], starts[1:]):
+        weights = np.ones(size_a, dtype=np.float64)
+        for l_idx, p_mat in enumerate(probs_at_levels):
+            weights *= p_mat[cluster_at_levels_a[:, l_idx], cluster_at_levels_b[start, l_idx]]
+        probs = weights / weights.sum()
+        cdf = np.cumsum(probs)
+        cdf /= cdf[-1]
+        a_indices[start:stop] = np.searchsorted(cdf, draws[start:stop], side="right")
+
+    bi_hsbm.add_edges_from(
+        (nodes_a[a_idx], nodes_b[b_idx]) for b_idx, a_idx in enumerate(a_indices)
+    )
 
     assert nx.is_bipartite(bi_hsbm)
     return bi_hsbm
@@ -137,7 +136,7 @@ def get_bipartite_pl(size_a: int, size_b: int, exponent: float):
 
     shuffled_a_indxs = np.arange(size_a)
     np.random.shuffle(shuffled_a_indxs)
-    for b_idx, b_node in tqdm(enumerate(nodes_b), desc="adding edges in bi_pl", leave=False):
+    for b_idx, b_node in enumerate(nodes_b):
         probs = np.array(
             [1 - np.pow(shuffled_a_indxs[a_idx] / size_a, exponent) for a_idx in range(size_a)]
         )
@@ -233,7 +232,7 @@ class CategoricalEncoder:
         )
 
     def __call__(self, x: torch.LongTensor):
-        return self.mlp(self.E(x))
+        return self.mlp(self.E.weight[x])
 
 
 class CategoricalDecoder:
