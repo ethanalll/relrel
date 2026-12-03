@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-DATA ?= $(HOME)/scratch/relrel-rt
+DATA ?= $(if $(wildcard /local/eb/.),/local/eb/$(or $(USER),$(shell id -un))/relrel-rt,$(HOME)/scratch/relrel-rt)
 PYTHON ?= pixi run python
 
 NAME ?=
