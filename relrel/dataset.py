@@ -1,4 +1,5 @@
 import dataclasses
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,25 @@ from relrel.schema import RandomSchemaGraphBuilder, SQLSchemaGraphBuilder
 from relrel.scm import SCM
 from relrel.skeleton import Skeleton
 from relrel.utils import TableType, set_random_seed
+
+
+@functools.lru_cache(maxsize=1)
+def load_minilm_vocab() -> tuple[str, ...]:
+    """Load the vendored clean whole-word vocabulary from all-MiniLM-L12-v2."""
+    vocab_path = Path(__file__).with_name("minilm_vocab.txt")
+    return tuple(vocab_path.read_text(encoding="utf-8").splitlines())
+
+
+def sample_minilm_tokens(k: int, *, seed: int) -> list[str]:
+    """Deterministically sample k distinct whole-word MiniLM vocabulary tokens."""
+    vocab = load_minilm_vocab()
+    if k < 0 or k > len(vocab):
+        raise ValueError(f"Requested {k} MiniLM tokens, but vocabulary has {len(vocab)} entries")
+    if k == 0:
+        return []
+    rng = np.random.default_rng(seed)
+    indices = rng.choice(len(vocab), size=k, replace=False)
+    return [vocab[int(i)] for i in indices]
 
 
 class SyntheticDataset(Dataset):
@@ -64,6 +84,9 @@ class SyntheticDataset(Dataset):
             "settings_fingerprint": config_fingerprint(settings),
             "schema_digest": schema_digest,
         }
+        if self.config.categorical_export == "text":
+            vocab_path = Path(__file__).with_name("minilm_vocab.txt")
+            identity["minilm_vocab_digest"] = hashlib.sha256(vocab_path.read_bytes()).hexdigest()
         return {**identity, "fingerprint": config_fingerprint(identity)}
 
     def get_db(self, upto_test_timestamp=True):
@@ -193,15 +216,23 @@ class SyntheticDataset(Dataset):
                 df.loc[nan_cells_idx, col_name] = np.nan
         return df
 
-    def process_categorical_data(self, df, feature_columns, pkey_col, fkey_cols):
+    def process_categorical_data(
+        self, df, feature_columns, pkey_col, fkey_cols, table_name: str = ""
+    ):
         """Format categorical columns according to ``config.categorical_export``.
 
-        Default ``plurel_bool`` matches PluRel v1.0.0 bit-for-bit: all numeric
-        categoricals become ``(col > 0).astype(bool)`` and constant ones are dropped.
+        - ``plurel_bool`` (default): matches PluRel v1.0.0 bit-for-bit; integer
+          categoricals become ``(col > 0).astype(bool)`` and constants are dropped.
+        - ``text``: binary ``[0, 1]`` becomes ``bool``; SQL ``ENUM`` string
+          categories keep their labels; multiclass integer categories map to
+          distinct whole-word tokens from ``all-MiniLM-L12-v2``.
+        - ``raw_int``: binary ``[0, 1]`` becomes ``bool``; multiclass integer
+          categories remain ``int64`` (SQL ``ENUM`` strings keep their labels).
         """
         mode = self.config.categorical_export
+        excluded = {pkey_col, *fkey_cols}
         for col_name, _type in list(df.dtypes.items()):
-            if col_name not in [pkey_col, *fkey_cols] and _type in [int]:
+            if col_name not in excluded and pd.api.types.is_integer_dtype(_type):
                 feature_column_info = feature_columns[col_name]
                 categories = feature_column_info["categories"]
                 if not categories:
@@ -212,17 +243,25 @@ class SyntheticDataset(Dataset):
                         if len(df[col_name].unique()) == 1:
                             df.drop(columns=[col_name], inplace=True)
                     elif type(categories[0]) == str:
-                        df[col_name] = df[col_name].map(lambda i: categories[i])
+                        lookup = np.asarray(categories, dtype=object)
+                        df[col_name] = lookup[df[col_name].to_numpy(dtype=np.intp, copy=False)]
                 elif mode == "text":
                     if categories == [0, 1]:
                         df[col_name] = df[col_name].astype(bool)
                     else:
-                        df[col_name] = df[col_name].map(lambda i: str(categories[int(i)]))
+                        if isinstance(categories[0], str):
+                            labels = categories
+                        else:
+                            token_seed = keyed_seed(self.seed, "cat_tokens", table_name, col_name)
+                            labels = sample_minilm_tokens(len(categories), seed=token_seed)
+                        lookup = np.asarray(labels, dtype=object)
+                        df[col_name] = lookup[df[col_name].to_numpy(dtype=np.intp, copy=False)]
                 elif mode == "raw_int":
                     if categories == [0, 1]:
                         df[col_name] = df[col_name].astype(bool)
-                    elif type(categories[0]) == str:
-                        df[col_name] = df[col_name].map(lambda i: categories[int(i)])
+                    elif isinstance(categories[0], str):
+                        lookup = np.asarray(categories, dtype=object)
+                        df[col_name] = lookup[df[col_name].to_numpy(dtype=np.intp, copy=False)]
         return df
 
     def make_db(self) -> Database:
@@ -327,6 +366,7 @@ class SyntheticDataset(Dataset):
                 feature_columns=feature_columns,
                 pkey_col=pkey_col,
                 fkey_cols=list(fkey_col_to_pkey_table.keys()),
+                table_name=table_name,
             )
             ##########################################
             time_col = "date" if "date" in df.columns else None
@@ -397,7 +437,9 @@ class SyntheticDataset(Dataset):
             }
             with scoped_rng(keyed_seed(self.seed, "postprocessing", name)):
                 frame = self.implant_nan(frames[name], pk, list(fks))
-                frame = self.process_categorical_data(frame, features, pk, list(fks))
+                frame = self.process_categorical_data(
+                    frame, features, pk, list(fks), table_name=name
+                )
             time_col = None
             if include_dates and info.get("type") == TableType.Activity:
                 time_col = "date"

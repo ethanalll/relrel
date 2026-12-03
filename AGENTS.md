@@ -57,7 +57,7 @@ Synthetic relational database generator extending PluRel v1.0.0 with a global fe
   - If an undated table has rows where all feature columns are NaN, `export` adds a `_rt_row` string column so `rustler pre` still materializes every physical row node.
 - **Export typing (`EXPORT_CAT`)**:
   - `plurel_bool` (default): matches PluRel v1.0.0 `(x > 0).astype(bool)` for all integer categoricals, drops constants (~50/50 `clf`/`reg` targets).
-  - `text`: binary `[0, 1]` → `bool` (`clf`); multiclass → string values (text context in RT).
+  - `text`: binary `[0, 1]` → `bool` (`clf`); SQL `ENUM` strings keep their labels; multiclass integer categories → distinct whole-word tokens sampled deterministically from vendored `relrel/minilm_vocab.txt` (`all-MiniLM-L12-v2` vocabulary, text context in RT).
   - `raw_int`: binary `[0, 1]` → `bool`; multiclass kept as `int64` (`SemType::Number` in `rustler pre`).
 - **Atomic staging**: `synthesize` and `export` write to temporary directories and atomically rename; existing destinations raise `FileExistsError`.
 

@@ -14,7 +14,7 @@ from torch_frame import stype
 
 from relrel.config import Choices, Config, DAGParams, DatabaseParams
 from relrel.dag import ErdosRenyi
-from relrel.dataset import SyntheticDataset
+from relrel.dataset import SyntheticDataset, load_minilm_vocab, sample_minilm_tokens
 from relrel.experiments import RunSpec, export, synthesize
 
 SCM_FAMILIES = {
@@ -286,3 +286,76 @@ def test_global_non_fixed_mlp_is_deterministic_and_sidecar_accurate():
         pd.testing.assert_frame_equal(db1.table_dict[name].df, db2.table_dict[name].df)
     assert "per-call hidden activations" in ds1.causal_metadata["mechanisms"]
     assert "activity tables dated" in ds1.causal_metadata["temporal_policy"]
+
+
+def test_minilm_vocab_and_sampler_invariants():
+    vocab = load_minilm_vocab()
+    assert len(vocab) > 10_000
+    assert len(set(vocab)) == len(vocab)
+    assert list(vocab) == sorted(vocab)
+    assert all(len(w) >= 2 and w.isascii() and w.isalpha() and w.islower() for w in vocab)
+
+    tokens_a = sample_minilm_tokens(8, seed=42)
+    tokens_b = sample_minilm_tokens(8, seed=42)
+    assert tokens_a == tokens_b
+    assert len(set(tokens_a)) == 8
+    assert sample_minilm_tokens(0, seed=42) == []
+    with pytest.raises(ValueError, match="MiniLM tokens"):
+        sample_minilm_tokens(len(vocab) + 1, seed=42)
+
+
+@pytest.mark.parametrize("dag", ["local", "global"])
+def test_export_cat_text_uses_minilm_tokens_and_preserves_rng_streams(dag):
+    vocab = set(load_minilm_vocab())
+    spec_text = RunSpec(dag=dag, decoding="quantile", export_cat="text", tiny=True)
+    spec_raw = RunSpec(dag=dag, decoding="quantile", export_cat="raw_int", tiny=True)
+
+    db_text = SyntheticDataset(10000, spec_text.to_config()).make_db()
+    db_raw = SyntheticDataset(10000, spec_raw.to_config()).make_db()
+
+    assert list(db_text.table_dict) == list(db_raw.table_dict)
+    found_multiclass_text = False
+    for name, table_text in db_text.table_dict.items():
+        table_raw = db_raw.table_dict[name]
+        assert list(table_text.df.columns) == list(table_raw.df.columns)
+        excluded = {table_text.pkey_col, table_text.time_col, *table_text.fkey_col_to_pkey_table}
+        for col in table_text.df.columns:
+            if col in excluded or not is_integer_dtype(table_raw.df[col]):
+                pd.testing.assert_series_equal(table_text.df[col], table_raw.df[col])
+            else:
+                found_multiclass_text = True
+                assert pd.api.types.is_string_dtype(table_text.df[col])
+                values = set(table_text.df[col].unique())
+                assert values <= vocab
+                # Exact 1-to-1 bijection between raw integer codes and MiniLM tokens.
+                pairs = set(
+                    zip(table_raw.df[col].tolist(), table_text.df[col].tolist(), strict=True)
+                )
+                assert len({code for code, _ in pairs}) == len(pairs)
+                assert len({tok for _, tok in pairs}) == len(pairs)
+    assert found_multiclass_text
+
+
+def test_export_cat_text_preserves_sql_enum_labels():
+    config = Config(categorical_export="text")
+    ds = SyntheticDataset(seed=0, config=config)
+    df = pd.DataFrame(
+        {
+            "id": [0, 1, 2],
+            "status": [0, 1, 2],
+            "flag": [0, 1, 0],
+            "bucket": [0, 1, 2],
+        }
+    )
+    features = {
+        "status": {"_stype": stype.categorical, "categories": ["open", "closed", "pending"]},
+        "flag": {"_stype": stype.categorical, "categories": [0, 1]},
+        "bucket": {"_stype": stype.categorical, "categories": [0, 1, 2]},
+    }
+    out = ds.process_categorical_data(df.copy(), features, "id", [], table_name="tickets")
+    assert out["status"].tolist() == ["open", "closed", "pending"]
+    assert pd.api.types.is_bool_dtype(out["flag"])
+    assert out["flag"].tolist() == [False, True, False]
+    vocab = set(load_minilm_vocab())
+    assert set(out["bucket"].tolist()) <= vocab
+    assert len(set(out["bucket"].tolist())) == 3
